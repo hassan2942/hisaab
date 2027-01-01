@@ -79,8 +79,43 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up the Android SDK
-        uses: android-actions/setup-android@v3
+      # The runner image already contains the Android SDK, so no third-party
+      # setup action is used here: one less thing that can break for reasons
+      # that have nothing to do with this project. All that is needed is for
+      # the licences to be accepted, and for Gradle to know where the SDK is.
+      - name: Prepare the Android SDK
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
+            for candidate in /usr/local/lib/android/sdk "$HOME/Android/Sdk"; do
+              [ -d "$candidate" ] && SDK="$candidate" && break
+            done
+          fi
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
+            echo "::error::No Android SDK found on this runner."
+            exit 1
+          fi
+          echo "Android SDK: $SDK"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK"     >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK" > local.properties
+
+          # Accept licences so Gradle may download any missing platform or
+          # build-tools. Failure here is not fatal: the image usually has them
+          # accepted already.
+          for candidate in \
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK/cmdline-tools/bin/sdkmanager" \
+            "$SDK/tools/bin/sdkmanager"
+          do
+            if [ -x "$candidate" ]; then
+              echo "Accepting licences with $candidate"
+              yes | "$candidate" --licenses > /dev/null 2>&1 || true
+              break
+            fi
+          done
+          echo "Installed platforms:"
+          ls "$SDK/platforms" 2>/dev/null || echo "  (none yet — Gradle will fetch one)"
 
       # The runner ships Gradle 9.x, which this project's Android Gradle Plugin
       # (8.7.3) does not support. The wrapper is generated in a scratch folder
@@ -104,11 +139,17 @@ jobs:
       - name: Build the debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
-      # Runs even if the build above failed, so one red run tells you
-      # everything that is wrong rather than only the first thing.
+      # Runs even if the build above failed, so one red run reports everything
+      # that is wrong rather than only the first thing. Skips itself quietly if
+      # the build never got as far as creating the wrapper.
       - name: Run the unit tests
         if: always()
-        run: ./gradlew test --no-daemon --stacktrace
+        run: |
+          if [ ! -x ./gradlew ]; then
+            echo "Skipped: the run did not reach the Gradle wrapper step."
+            exit 0
+          fi
+          ./gradlew test --no-daemon --stacktrace
 
       - name: Upload the APK
         if: always()
